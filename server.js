@@ -1,8 +1,16 @@
 'use strict';
 
 const app = require('./app');
-const port = process.argv.length >= 3 ? +process.argv[2] : 3000;
+const { initDatabase } = require('./db');
 
-app.listen(port, () =>
-    console.log(`Server is listening on http://localhost:${port}`)
-);
+const port = 3000;
+
+async function start() {
+  await initDatabase();
+
+  app.listen(port, () => {
+    console.log(`Server is listening on http://localhost:${port}`);
+  });
+}
+
+start();

@@ -3,13 +3,10 @@
 const express = require('express');
 const routes = express.Router();
 
+const { pool } = require('../../db');
+
 const crypto = require('crypto');
 const argon2 = require('argon2');
-const fs = require('fs');
-const path = require('path');
-
-const data = JSON.parse(fs.readFileSync(path.join(__dirname, '../data/data.json')));
-
 
 async function hashPassword(password) {
   return await argon2.hash(password, {
@@ -19,15 +16,15 @@ async function hashPassword(password) {
 
 
 async function getCryptoKey(masterPassword, salt) {
-  return await argon2.hash(masterPassword, {
-    type: argon2.argon2id,
-    salt,
-    raw: true,
-    hashLength: 32,
-    memoryCost: 19456,
-    timeCost: 2,
-    parallelism: 1
-  });
+    return await argon2.hash(masterPassword, {
+        type: argon2.argon2id,
+        salt,
+        raw: true,
+        hashLength: 32,
+        memoryCost: 19456,
+        timeCost: 2,
+        parallelism: 1
+    });
 }
 
 async function encrypt(text, key) {
@@ -60,44 +57,106 @@ async function decrypt(encryptedData, ivHex, tagHex, key) {
     return decrypted;
 }
 
-function getUser(username) {
-    //todo turn into postgres
-    return data[username];
+async function getUser(username) {
+    const result = await pool.query(
+        'SELECT * FROM users WHERE username = $1',
+        [username]
+    );
+
+    return result.rows[0];
 }
 
 async function createUser(username, password) {
     const salt = crypto.randomBytes(16);
     const hashed_password = await hashPassword(password);
-    
-    const user_entry = {
-        "master_pw": hashed_password,
-        "salt": salt.toString("hex"),
-        "entries": []
-    }
-    data[username] = user_entry;
-    
-    fs.writeFileSync(
-        path.join(__dirname, '../data/data.json'),
-        JSON.stringify(data, null, 2)
+
+    await pool.query(
+        `
+        INSERT INTO users (username, master_pw, salt)
+        VALUES ($1, $2, $3)
+        `,
+        [username, hashed_password, salt.toString('hex')]
+    );
+}
+
+
+async function getEntries(userId) {
+    const result = await pool.query(
+        `
+        SELECT id, encrypted_data, iv_hex, tag_hex
+        FROM entries
+        WHERE user_id = $1
+        ORDER BY id ASC
+        `,
+        [userId]
+    );
+
+    return result.rows;
+}
+
+async function createEntry(userId, encrypted) {
+    await pool.query(
+        `
+        INSERT INTO entries (user_id, encrypted_data, iv_hex, tag_hex)
+        VALUES ($1, $2, $3, $4)
+        `,
+        [
+        userId,
+        encrypted.encryptedData,
+        encrypted.iv,
+        encrypted.tag
+        ]
+    );
+}
+
+async function delete_entry(userId, entryId) {
+    await pool.query(
+        `
+        DELETE FROM entries
+        WHERE user_id = $1 AND id = $2
+        `,
+        [userId, entryId]
     );
 }
 
 routes.post('/create_user', async (req, res) => {
     const username = req.body.username;
-    const user = getUser(username);
     const password = req.body.password;
+
+    const user = await getUser(username);
+
     if (user) {
         return res.sendStatus(409);
     }
-    else {
-        await createUser(username, password)
-        return res.sendStatus(201)
+
+    await createUser(username, password);
+
+    return res.sendStatus(201);
+});
+
+routes.post('/delete_entry', async (req, res) => {
+    const username = req.body.username;
+    let user = await getUser(username);
+    const password = req.body.password;
+    if (!user) {
+        return res.sendStatus(404);
     }
+    
+    const validation = await argon2.verify(user.master_pw, password);
+    if (!validation) {
+        return res.sendStatus(401);
+    }
+
+    const entryId = req.body.entry_id;
+
+    await delete_entry(user.id, entryId);
+
+    return res.sendStatus(200);
 });
 
 routes.post('/get_entries', async (req, res) => {
     const username = req.body.username;
-    const user = getUser(username);
+    const user = await getUser(username);
     const password = req.body.password;
     
     if (!user) {
@@ -110,29 +169,44 @@ routes.post('/get_entries', async (req, res) => {
     }
 
     const crypto_key = await getCryptoKey(password, Buffer.from(user.salt, 'hex'));
+    
+    const entries = await getEntries(user.id);
 
     let decrypted_data = [];
-    for (const entry of user["entries"]) {
-        const decrypted_entry = await decrypt(entry["encrypted_data"], entry["ivHex"], entry["tagHex"], crypto_key);
-        decrypted_data.push(JSON.parse(decrypted_entry));
+    for (const entry of entries) {
+        const decrypted_entry = await decrypt(
+        entry.encrypted_data,
+        entry.iv_hex,
+        entry.tag_hex,
+        crypto_key
+        );
+
+        const parsed_entry = JSON.parse(decrypted_entry);
+
+        parsed_entry.id = entry.id;
+
+        decrypted_data.push(parsed_entry);
     }
     return res.status(200).json(decrypted_data);
 });
 
 routes.post('/create_entry', async (req, res) => {
     const username = req.body.username;
-    let user = getUser(username);
+    let user = await getUser(username);
     const password = req.body.password;
     if (!user) {
         return res.sendStatus(404);
     }
 
-    const validation = await argon2.verify(user["master_pw"], password);
+    const validation = await argon2.verify(user.master_pw, password);
     if (!validation) {
         return res.sendStatus(401);
     }
 
-    const crypto_key = await getCryptoKey(password, Buffer.from(user.salt, 'hex'));
+    const crypto_key = await getCryptoKey(
+        password, 
+        Buffer.from(user.salt, 'hex')
+    );
 
     const entry = {
         site: req.body.entry_site,
@@ -145,18 +219,7 @@ routes.post('/create_entry', async (req, res) => {
 
     const encrypted = await encrypt(plaintext, crypto_key);
 
-    const encrypted_entry = {
-        encrypted_data: encrypted.encryptedData,
-        ivHex: encrypted.iv,
-        tagHex: encrypted.tag
-    };
-
-    user["entries"].push(encrypted_entry);
-
-    fs.writeFileSync(
-        path.join(__dirname, '../data/data.json'),
-        JSON.stringify(data, null, 2)
-    );
+    await createEntry(user.id, encrypted)
 
     return res.sendStatus(201);
 });
